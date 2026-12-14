@@ -32,15 +32,47 @@ async function testAdnConnection() {
       redirect: "error",
       signal: controller.signal
     });
-    if (!response.ok) {
-      throw new Error(`O ADN respondeu HTTP ${response.status}. Confira o certificado selecionado.`);
+    let data;
+    try {
+      data = await response.json();
+    } catch (error) {
+      if (error.name !== "SyntaxError") throw error;
     }
-    const data = await response.json();
-    if (!data || !Array.isArray(data.LoteDFe) ||
-      (Array.isArray(data.Erros) && data.Erros.length > 0)) {
+    const errors = Array.isArray(data?.Erros) ? data.Erros : [];
+
+    // E2220 is the ADN's authenticated response for an empty distribution.
+    // Do not treat a generic 404 or other ADN error as a valid certificate.
+    if (response.status === 404 && errors.length === 1 && errors[0]?.Codigo === "E2220") {
+      return { status: response.status };
+    }
+    if (!response.ok || errors.length) {
+      const knownError = errors.find(error => /^E\d{3,4}$/.test(error?.Codigo || ""))?.Codigo;
+      const certificateErrors = {
+        E2210: "O ADN recusou o certificado de transmissão como inválido.",
+        E2211: "O ADN informou que o certificado de transmissão foi revogado.",
+        E2212: "O ADN informou um erro na cadeia de certificação.",
+        E2213: "O ADN informou que o certificado de transmissão expirou.",
+        E2214: "O ADN não conseguiu consultar a lista de certificados revogados."
+      };
+      const detail = certificateErrors[knownError] || (
+        response.status === 401 || response.status === 403
+          ? "O ADN não autorizou o acesso com o certificado em uso."
+          : response.status >= 500
+            ? "O serviço do ADN retornou uma falha."
+            : "O ADN não confirmou o acesso."
+      );
+      throw new Error(`${detail} (HTTP ${response.status}${knownError ? ", " + knownError : ""}).`);
+    }
+    if (!Array.isArray(data?.LoteDFe)) {
       throw new Error("O ADN não retornou uma resposta válida da distribuição de documentos.");
     }
     return { status: response.status };
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error("O ADN não respondeu a tempo. Tente novamente.");
+    if (error instanceof TypeError) {
+      throw new Error("Não foi possível estabelecer a conexão com o ADN. O Chrome pode não ter apresentado o certificado, ou o serviço pode estar indisponível.");
+    }
+    throw error;
   } finally {
     clearTimeout(timeout);
   }
